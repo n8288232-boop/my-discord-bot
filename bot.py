@@ -1,4 +1,4 @@
--*- coding: utf-8 -*-
+#-*- coding: utf-8 -*-
 """
 ヤニカスbot 経済Bot本体
 discord.py 2.x / 2.7 対応
