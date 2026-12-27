@@ -78,7 +78,7 @@ def sb_update_balance(guild_id: int, user_id: int, amount: int):
         return False
 
 def sb_add_balance(guild_id: int, user_id: int, amount: int):
-    """Supabase で残高を加算"""
+    """Supabase で残高を加算（select + update の2往復）"""
     if not supabase:
         return False
     try:
@@ -283,15 +283,16 @@ async def pay(interaction: discord.Interaction, member: discord.Member, amount: 
         return
     gid = interaction.guild_id
     if USE_SUPABASE:
+        # 送信者残高を1回で取得
         sender_wallet = sb_get_wallet(gid, interaction.user.id)
         if not sender_wallet or sender_wallet[0] < amount:
             await interaction.response.send_message("所持金が足りません。", ephemeral=True)
             return
+        # 受信者を確保（存在しなければ作成）
         sb_ensure_wallet(gid, member.id)
-        # 減算
-        new_sender = sender_wallet[0] - amount
-        sb_update_wallet(gid, interaction.user.id, balance=new_sender)
-        # 加算
+        # 送信者減算（1更新）
+        sb_update_wallet(gid, interaction.user.id, balance=sender_wallet[0] - amount)
+        # 受信者加算（sb_add_balanceは内部でselect+updateだが、これ以上減らせない場合はそのまま）
         sb_add_balance(gid, member.id, amount)
         cur = currency_name(gid)
         await interaction.response.send_message(f"{member.display_name}に {amount:,} {cur} 送金しました！", ephemeral=True)
