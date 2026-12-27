@@ -315,12 +315,10 @@ def build_v2_view(*, content=None, embed=None):
     if embed is not None:
         if embed.title:
             container.add_item(discord.ui.TextDisplay(f"## {embed.title}"))
-        if embed.description:
             if embed.title == "💰 資産明細":
-                container.add_item(discord.ui.TextDisplay(embed.description))
                 container.add_item(discord.ui.Separator())
-            else:
-                container.add_item(discord.ui.TextDisplay(embed.description))
+        if embed.description:
+            container.add_item(discord.ui.TextDisplay(embed.description))
         for field in embed.fields:
             container.add_item(
                 discord.ui.TextDisplay(f"**{field.name}**\n{field.value}")
