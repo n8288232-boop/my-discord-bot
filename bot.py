@@ -233,20 +233,35 @@ async def pay(interaction: discord.Interaction, member: discord.Member, amount: 
 async def daily(interaction: discord.Interaction):
     now = int(time.time())
     gid, uid = interaction.guild_id, interaction.user.id
-    with connect_db() as db:
-        db.execute("BEGIN IMMEDIATE")
-        ensure_wallet(db, gid, uid)
-        row = db.execute("SELECT LAST_CLAIM FROM DAILY_CLAIMS WHERE GUILD_ID=? AND USER_ID=?", (gid, uid)).fetchone()
-        last = row[0] if row else 0
+    cur = currency_name(gid)
+    
+    if USE_SUPABASE:
+        # Supabase
+        sb_ensure_wallet(gid, uid)
+        result = supabase.table("daily_claims").select("last_claim").eq("guild_id", gid).eq("user_id", uid).execute()
+        last = result.data[0]["last_claim"] if result.data else 0
         if now - last < DAILY_COOLDOWN:
             remaining = DAILY_COOLDOWN - (now - last)
-            db.rollback()
             await interaction.response.send_message(f"次の報酬まで {remaining // 3600}時間 {(remaining % 3600) // 60}分です。", ephemeral=True)
             return
-        db.execute("INSERT INTO DAILY_CLAIMS (GUILD_ID, USER_ID, LAST_CLAIM) VALUES (?, ?, ?) ON CONFLICT(GUILD_ID, USER_ID) DO UPDATE SET LAST_CLAIM=excluded.LAST_CLAIM", (gid, uid, now))
-        db.execute("UPDATE WALLETS SET BALANCE=BALANCE+? WHERE GUILD_ID=? AND USER_ID=?", (DAILY_AMOUNT, gid, uid))
-        db.commit()
-    cur = currency_name(gid)
+        supabase.table("daily_claims").upsert({"guild_id": gid, "user_id": uid, "last_claim": now}).execute()
+        sb_add_balance(gid, uid, DAILY_AMOUNT)
+    else:
+        # SQLite
+        with connect_db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            ensure_wallet(db, gid, uid)
+            row = db.execute("SELECT LAST_CLAIM FROM DAILY_CLAIMS WHERE GUILD_ID=? AND USER_ID=?", (gid, uid)).fetchone()
+            last = row[0] if row else 0
+            if now - last < DAILY_COOLDOWN:
+                remaining = DAILY_COOLDOWN - (now - last)
+                db.rollback()
+                await interaction.response.send_message(f"次の報酬まで {remaining // 3600}時間 {(remaining % 3600) // 60}分です。", ephemeral=True)
+                return
+            db.execute("INSERT INTO DAILY_CLAIMS (GUILD_ID, USER_ID, LAST_CLAIM) VALUES (?, ?, ?) ON CONFLICT(GUILD_ID, USER_ID) DO UPDATE SET LAST_CLAIM=excluded.LAST_CLAIM", (gid, uid, now))
+            db.execute("UPDATE WALLETS SET BALANCE=BALANCE+? WHERE GUILD_ID=? AND USER_ID=?", (DAILY_AMOUNT, gid, uid))
+            db.commit()
+    
     embed = discord.Embed(title="🎁 デイリーボーナス GET！", description=f"**{DAILY_AMOUNT:,} {cur}** を受け取りました。", color=discord.Color.gold())
     await interaction.response.send_message(embed=embed)
 
