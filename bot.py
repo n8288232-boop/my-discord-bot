@@ -25,7 +25,7 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 # Supabase 接続
 SUPABASE_URL = os.getenv("SUPABASE_URL", "")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY", "")
-supabase: Client | None = None
+supabase = None  # type: ignore
 
 if SUPABASE_AVAILABLE and SUPABASE_URL and SUPABASE_KEY:
     try:
@@ -35,6 +35,63 @@ if SUPABASE_AVAILABLE and SUPABASE_URL and SUPABASE_KEY:
         print(f"[起動] Supabase 接続失敗: {e}", flush=True)
 else:
     print("[起動] Supabase 未設定（SUPABASE_URL / SUPABASE_KEY）", flush=True)
+
+# ===== Supabase 経済関数 =====
+
+def sb_ensure_wallet(guild_id: int, user_id: int):
+    """Supabase でウォレットを確保"""
+    if not supabase:
+        return None
+    try:
+        result = supabase.table("wallets").select("*").eq("guild_id", guild_id).eq("user_id", user_id).execute()
+        if not result.data:
+            # 初期残高を取得
+            cur_result = supabase.table("currencies").select("initial_balance").eq("guild_id", guild_id).execute()
+            initial = cur_result.data[0]["initial_balance"] if cur_result.data else 30000
+            supabase.table("wallets").insert({
+                "guild_id": guild_id,
+                "user_id": user_id,
+                "balance": initial,
+                "bank_balance": 0,
+                "gems": 0
+            }).execute()
+            return (initial, 0, 0)
+        row = result.data[0]
+        return (row["balance"], row["bank_balance"], row["gems"])
+    except Exception as e:
+        print(f"[Supabase] ensure_wallet error: {e}", flush=True)
+        return None
+
+def sb_get_wallet(guild_id: int, user_id: int):
+    """Supabase からウォレットを取得"""
+    return sb_ensure_wallet(guild_id, user_id)
+
+def sb_update_balance(guild_id: int, user_id: int, amount: int):
+    """Supabase で残高を更新"""
+    if not supabase:
+        return False
+    try:
+        supabase.table("wallets").update({"balance": amount}).eq("guild_id", guild_id).eq("user_id", user_id).execute()
+        return True
+    except Exception as e:
+        print(f"[Supabase] update_balance error: {e}", flush=True)
+        return False
+
+def sb_add_balance(guild_id: int, user_id: int, amount: int):
+    """Supabase で残高を加算"""
+    if not supabase:
+        return False
+    try:
+        result = supabase.table("wallets").select("balance").eq("guild_id", guild_id).eq("user_id", user_id).execute()
+        if result.data:
+            new_balance = result.data[0]["balance"] + amount
+            supabase.table("wallets").update({"balance": new_balance}).eq("guild_id", guild_id).eq("user_id", user_id).execute()
+            return True
+    except Exception as e:
+        print(f"[Supabase] add_balance error: {e}", flush=True)
+    return False
+
+USE_SUPABASE = supabase is not None
 if not TOKEN:
     raise SystemExit("DISCORD_TOKEN が設定されていません。")
 
@@ -105,6 +162,8 @@ def ensure_wallet(db, guild_id, user_id):
         db.execute("INSERT OR IGNORE INTO WALLETS (GUILD_ID, USER_ID, BALANCE, BANK_BALANCE, GEMS) VALUES (?, ?, ?, 0, 0)", (guild_id, user_id, initial))
 
 def get_wallet(guild_id, user_id):
+    if USE_SUPABASE:
+        return sb_get_wallet(guild_id, user_id)
     with connect_db() as db:
         ensure_wallet(db, guild_id, user_id)
         return db.execute("SELECT BALANCE, BANK_BALANCE, GEMS FROM WALLETS WHERE GUILD_ID=? AND USER_ID=?", (guild_id, user_id)).fetchone()
