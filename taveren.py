@@ -1,19 +1,18 @@
 # -*- coding: utf-8 -*-
 """
-tavern.py - Yanikasubot optimized replacement
-discord.py 2.7+ / Components V2
+tavern.py - Yanikasubot + Room System (integrated)
+discord.py 2.7+ / Components V2 / Supabase
 
 Features:
-- Free secret VC (max 2, auto-delete when empty)
-- Multiple VC creators
-- Persistent SQLite cumulative member stay time per creator room
-- Automatic creator-room / secret-room owner transfer to the longest-staying remaining member
-- Manual owner transfer, lock, rename, invite, limit, kick, block/unblock, remember settings
-- /vc_status (接続中VCのステータス変更・誰でも可) and /set_clean_vc
+- Free secret VC, VC creators, owner transfer, lock/rename/invite/limit/kick/block
+- /vc_status, /set_clean_vc, /vc_creator, /secret_vc
+- Room System: panel buy (room_buy:), role hierarchy pricing, core time, timer
+- /room_panel_post
 """
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import logging
 import os
@@ -37,24 +36,24 @@ TAVERN_DB = os.path.join(PARENT_DIR if IS_YANIKASU else BASE_DIR, "tavern.db")
 USER_LIMIT = 5
 BITRATE = 64000
 LOG = logging.getLogger("tavern")
-VERSION = "2026-12-23-secret-transfer-v2"
+VERSION = "2026-12-28-room-integrated-v1"
 
-# 雲宿料金表（LA）
-KUMO_PRICES = {
-    "normal": {6: 20000, 12: 40000, 24: 60000},
-    "normal_white": {6: 5000, 12: 10000, 24: 15000},
-    "vip": {6: 50000, 12: 100000, 24: 150000},
-    "secret": {6: 75000, 12: 150000, 24: 225000},
-    "secret2": {6: 30000, 12: 60000, 24: 100000},
-}
-KUMO_NAMES = {
-    "normal": "通常ルーム",
-    "vip": "VIPルーム",
-    "secret": "シークレットルーム",
-    "secret2": "シークレットルーム（2人用）",
-}
-
-
+try:
+    from __main__ import (
+        supabase, USE_SUPABASE, get_wallet, sb_update_wallet, sb_add_balance, currency_name, bot as main_bot,
+    )
+except ImportError:
+    supabase = None
+    USE_SUPABASE = False
+    main_bot = None
+    def get_wallet(guild_id, user_id):
+        return (0, 0, 0)
+    def sb_update_wallet(guild_id, user_id, balance=None, bank_balance=None, gems=None):
+        return False
+    def sb_add_balance(guild_id, user_id, amount):
+        return False
+    def currency_name(guild_id):
+        return "LA"
 
 def db_connect():
     db = sqlite3.connect(TAVERN_DB, timeout=20)
@@ -122,15 +121,7 @@ def setup_db():
             PRIMARY KEY (CHANNEL_ID, USER_ID)
         );
         CREATE INDEX IF NOT EXISTS IDX_VC_MEMBER_TIME ON VC_MEMBER_TIME(CHANNEL_ID, TOTAL_SECONDS DESC);
-        CREATE TABLE IF NOT EXISTS KUMO_ROOMS (
-            CHANNEL_ID INTEGER PRIMARY KEY,
-            GUILD_ID INTEGER NOT NULL,
-            OWNER_ID INTEGER NOT NULL,
-            ROOM_TYPE TEXT NOT NULL,
-            EXPIRES_AT INTEGER NOT NULL,
-            CREATED_AT INTEGER NOT NULL
-        );
-        """)
+                """)
 
 
 def is_admin(interaction: discord.Interaction) -> bool:
@@ -248,6 +239,257 @@ def clear_room_time(channel_id: int):
     with tavern_db() as db:
         db.execute("DELETE FROM VC_MEMBER_TIME WHERE CHANNEL_ID=?", (channel_id,))
         db.execute("DELETE FROM VC_MEMBER_SESSIONS WHERE CHANNEL_ID=?", (channel_id,))
+
+
+
+
+# ==================================================
+# Room System (Supabase)
+# ==================================================
+def sb_get_room_type(guild_id: int, key_name: str):
+    if not supabase:
+        return None
+    try:
+        result = supabase.table("room_types").select("*").eq("guild_id", guild_id).eq("key_name", key_name).eq("enabled", True).execute()
+        return result.data[0] if result.data else None
+    except Exception as e:
+        print(f"[Room] get_room_type error: {e}", flush=True)
+        return None
+
+def sb_get_button(custom_id: str):
+    if not supabase:
+        return None
+    try:
+        result = supabase.table("panel_buttons").select("*").eq("custom_id", custom_id).execute()
+        return result.data[0] if result.data else None
+    except Exception as e:
+        print(f"[Room] get_button error: {e}", flush=True)
+        return None
+
+def sb_get_role_prices(guild_id: int, room_type_key: str, hours: int):
+    if not supabase:
+        return []
+    try:
+        result = supabase.table("room_role_prices").select("*").eq("guild_id", guild_id).eq("room_type_key", room_type_key).eq("hours", hours).execute()
+        return result.data or []
+    except Exception as e:
+        print(f"[Room] get_role_prices error: {e}", flush=True)
+        return []
+
+def sb_get_room_settings(guild_id: int):
+    if not supabase:
+        return None
+    try:
+        result = supabase.table("room_settings").select("*").eq("guild_id", guild_id).execute()
+        return result.data[0] if result.data else None
+    except Exception as e:
+        print(f"[Room] get_settings error: {e}", flush=True)
+        return None
+
+def sb_create_active_room(data: dict) -> bool:
+    if not supabase:
+        return False
+    try:
+        supabase.table("room_active").insert(data).execute()
+        return True
+    except Exception as e:
+        print(f"[Room] create_active_room error: {e}", flush=True)
+        return False
+
+def sb_update_active_room(channel_id: int, **fields) -> bool:
+    if not supabase:
+        return False
+    try:
+        supabase.table("room_active").update(fields).eq("channel_id", channel_id).execute()
+        return True
+    except Exception as e:
+        print(f"[Room] update_active_room error: {e}", flush=True)
+        return False
+
+def sb_delete_active_room(channel_id: int) -> bool:
+    if not supabase:
+        return False
+    try:
+        supabase.table("room_active").delete().eq("channel_id", channel_id).execute()
+        return True
+    except Exception as e:
+        print(f"[Room] delete_active_room error: {e}", flush=True)
+        return False
+
+def sb_get_all_active_rooms(guild_id=None):
+    if not supabase:
+        return []
+    try:
+        query = supabase.table("room_active").select("*")
+        if guild_id:
+            query = query.eq("guild_id", guild_id)
+        return query.execute().data or []
+    except Exception as e:
+        print(f"[Room] get_all_active_rooms error: {e}", flush=True)
+        return []
+
+def calculate_room_price(guild, member, room_type_key: str, hours: int, base_price: int) -> int:
+    role_prices = sb_get_role_prices(guild.id, room_type_key, hours)
+    if not role_prices:
+        return base_price
+    price_map = {row["role_id"]: row["price"] for row in role_prices}
+    candidates = [(role.position, price_map[role.id]) for role in member.roles if role.id in price_map]
+    if not candidates:
+        return base_price
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    return candidates[0][1]
+
+def is_room_paused(guild_id: int) -> bool:
+    settings = sb_get_room_settings(guild_id)
+    if not settings or not settings.get("pause_enabled", True):
+        return False
+    now = datetime.datetime.now().time()
+    start = datetime.time(settings["pause_start_hour"], settings["pause_start_min"])
+    end = datetime.time(settings["pause_end_hour"], settings["pause_end_min"])
+    if start == end:
+        return False
+    if start < end:
+        return start <= now < end
+    return now >= start or now < end
+
+async def create_room_voice_channel(guild, owner, room_type: dict, hours: int):
+    name = f"{room_type['display_name']}｜{owner.display_name}"
+    is_secret = bool(room_type.get("is_secret"))
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=not is_secret, connect=not is_secret),
+        owner: discord.PermissionOverwrite(view_channel=True, connect=True, speak=True, manage_channels=True, move_members=True, mute_members=True, send_messages=True),
+    }
+    if guild.me:
+        overwrites[guild.me] = discord.PermissionOverwrite(view_channel=True, connect=True, speak=True, manage_channels=True, move_members=True, manage_messages=True)
+    user_limit = int(room_type.get("user_limit") or 0)
+    return await guild.create_voice_channel(
+        name=name[:100], user_limit=user_limit if user_limit > 0 else 0,
+        bitrate=min(BITRATE, guild.bitrate_limit), overwrites=overwrites, reason=f"部屋購入: {owner}",
+    )
+
+async def cleanup_room(channel_id: int, reason: str = ""):
+    sb_delete_active_room(channel_id)
+    print(f"[Room] cleanup channel_id={channel_id} reason={reason}", flush=True)
+
+async def handle_room_buy(interaction: discord.Interaction, custom_id: str):
+    await interaction.response.defer(ephemeral=True)
+    button = sb_get_button(custom_id)
+    if not button:
+        return await interaction.followup.send("ボタン情報が見つかりません。", ephemeral=True)
+    guild = interaction.guild
+    if not guild:
+        return await interaction.followup.send("サーバー内で実行してください。", ephemeral=True)
+    member = interaction.user if isinstance(interaction.user, discord.Member) else guild.get_member(interaction.user.id)
+    if not member:
+        return await interaction.followup.send("メンバー情報を取得できませんでした。", ephemeral=True)
+    room_type_key = button["room_type_key"]
+    hours = int(button["hours"])
+    base_price = int(button["base_price"])
+    room_type = sb_get_room_type(guild.id, room_type_key)
+    if not room_type:
+        return await interaction.followup.send("部屋タイプが無効です。", ephemeral=True)
+    if is_room_paused(guild.id):
+        return await interaction.followup.send("現在コアタイム中のため購入できません。", ephemeral=True)
+    price = calculate_room_price(guild, member, room_type_key, hours, base_price)
+    cur = currency_name(guild.id)
+    wallet = get_wallet(guild.id, member.id)
+    if not wallet or wallet[0] < price:
+        return await interaction.followup.send(f"所持金が足りません。（必要: {price:,} {cur}）", ephemeral=True)
+    if USE_SUPABASE:
+        sb_update_wallet(guild.id, member.id, balance=wallet[0] - price)
+    try:
+        channel = await create_room_voice_channel(guild, member, room_type, hours)
+    except Exception as e:
+        if USE_SUPABASE:
+            sb_add_balance(guild.id, member.id, price)
+        print(f"[Room] VC作成失敗: {e}", flush=True)
+        return await interaction.followup.send("部屋の作成に失敗しました。返金しました。", ephemeral=True)
+    now = int(time.time())
+    sb_create_active_room({
+        "channel_id": channel.id, "guild_id": guild.id, "owner_id": member.id,
+        "room_type_key": room_type_key, "hours": hours, "price_paid": price,
+        "expires_at": now + hours * 3600, "remaining_minutes": hours * 60,
+        "notified_pause": False, "created_at": now,
+    })
+    try:
+        await member.move_to(channel)
+    except Exception:
+        pass
+    await interaction.followup.send(
+        f"**{room_type['display_name']}** を購入しました！\n料金: **{price:,} {cur}**\n利用時間: **{hours}時間**\n部屋: {channel.mention}",
+        ephemeral=True,
+    )
+
+@tasks.loop(minutes=1)
+async def room_timer_loop():
+    active_rooms = sb_get_all_active_rooms()
+    if not active_rooms:
+        return
+    bot = main_bot
+    if bot is None:
+        return
+    for room in active_rooms:
+        guild = bot.get_guild(room["guild_id"])
+        if not guild:
+            continue
+        channel = guild.get_channel(room["channel_id"])
+        if channel is None:
+            await cleanup_room(room["channel_id"], "channel not found")
+            continue
+        paused = is_room_paused(guild.id)
+        if paused:
+            for m in list(channel.members):
+                try:
+                    await m.move_to(None, reason="コアタイムのため")
+                except Exception:
+                    pass
+            if not room.get("notified_pause"):
+                sb_update_active_room(room["channel_id"], notified_pause=True)
+                try:
+                    await channel.send(f"⏸️ **コアタイム**のため通話を切断し、タイマーを一時停止しました。\n残り約{room['remaining_minutes']}分は終了後に再開されます。")
+                except Exception:
+                    pass
+        else:
+            if room.get("notified_pause"):
+                sb_update_active_room(room["channel_id"], notified_pause=False)
+                try:
+                    await channel.send(f"▶️ コアタイム終了。残り約{room['remaining_minutes']}分のカウントを再開します。")
+                except Exception:
+                    pass
+            new_remaining = int(room["remaining_minutes"]) - 1
+            sb_update_active_room(room["channel_id"], remaining_minutes=new_remaining)
+            if new_remaining == 5:
+                try:
+                    await channel.send("⚠️ **残り利用時間が5分**になりました。")
+                except Exception:
+                    pass
+            if new_remaining <= 0:
+                try:
+                    await channel.delete(reason="部屋の利用時間満了")
+                except Exception:
+                    pass
+                await cleanup_room(room["channel_id"], "time expired")
+
+@room_timer_loop.before_loop
+async def before_room_timer():
+    if main_bot:
+        await main_bot.wait_until_ready()
+
+class RoomPanelView(discord.ui.View):
+    def __init__(self, buttons, timeout=None):
+        super().__init__(timeout=timeout)
+        style_map = {"primary": discord.ButtonStyle.primary, "secondary": discord.ButtonStyle.secondary,
+                     "success": discord.ButtonStyle.success, "danger": discord.ButtonStyle.danger}
+        for b in buttons:
+            self.add_item(discord.ui.Button(
+                label=str(b["label"])[:80],
+                style=style_map.get(b.get("style", "primary"), discord.ButtonStyle.primary),
+                custom_id=b["custom_id"], emoji=b.get("emoji") or None,
+            ))
+
+async def post_room_panel(channel, title, description, buttons):
+    embed = discord.Embed(title=title[:256], description=(description or "")[:4096], color=discord.Color.blurple())
+    return await channel.send(embed=embed, view=RoomPanelView(buttons))
 
 
 async def respond(interaction: discord.Interaction, text: str, *, ephemeral=True):
@@ -536,11 +778,15 @@ class Tavern(commands.Cog):
     async def cog_load(self):
         setup_db()
         self._startup_task = asyncio.create_task(self._startup_reconcile())
+        if not room_timer_loop.is_running():
+            room_timer_loop.start()
         LOG.info("tavern loaded version=%s", VERSION)
         print(f"[拡張機能] tavern version={VERSION}", flush=True)
 
     def cog_unload(self):
         self._cleanup_task.cancel()
+        if room_timer_loop.is_running():
+            room_timer_loop.cancel()
         task = getattr(self, "_startup_task", None)
         if task and not task.done():
             task.cancel()
@@ -811,55 +1057,46 @@ class Tavern(commands.Cog):
             await respond(interaction, "ステータスの変更に失敗しました。")
 
 
-    # ===== 雲宿機能 =====
-    @app_commands.command(name="kumoyado_panel", description="雲宿購入パネルを設置")
-    @app_commands.guild_only()
-    @app_commands.default_permissions(administrator=True)
-    async def kumoyado_panel(self, interaction: discord.Interaction):
-        view = discord.ui.LayoutView(timeout=None)
-        view.add_item(discord.ui.Container(
-            discord.ui.TextDisplay(
-                "## 雲宿 購入パネル\n"
-                "お部屋の種類と利用時間を選んでください。\n"
-                "料金はサーバー内通貨（LA）から差し引かれます。"
-            ),
-            discord.ui.Separator(visible=True),
-            discord.ui.ActionRow(
-                discord.ui.Button(label="通常ルーム", style=discord.ButtonStyle.primary, custom_id="kumo:normal"),
-                discord.ui.Button(label="VIPルーム", style=discord.ButtonStyle.success, custom_id="kumo:vip"),
-            ),
-            discord.ui.ActionRow(
-                discord.ui.Button(label="シークレット", style=discord.ButtonStyle.secondary, custom_id="kumo:secret"),
-                discord.ui.Button(label="シークレット（2人）", style=discord.ButtonStyle.secondary, custom_id="kumo:secret2"),
-            ),
-            accent_colour=0x87CEEB,
-        ))
-        await interaction.response.send_message(view=view)
-        await interaction.followup.send("雲宿パネルを設置しました。", ephemeral=True)
+    @commands.Cog.listener()
+    async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel):
+        if isinstance(channel, discord.VoiceChannel):
+            await cleanup_room(channel.id, "channel deleted event")
 
-    @app_commands.command(name="kumoyado_buy", description="雲宿を購入")
-    @app_commands.describe(room_type="部屋の種類", hours="利用時間")
-    @app_commands.choices(room_type=[
-        app_commands.Choice(name="通常ルーム", value="normal"),
-        app_commands.Choice(name="VIPルーム", value="vip"),
-        app_commands.Choice(name="シークレットルーム", value="secret"),
-        app_commands.Choice(name="シークレット（2人用）", value="secret2"),
-    ])
-    @app_commands.choices(hours=[
-        app_commands.Choice(name="6時間", value=6),
-        app_commands.Choice(name="12時間", value=12),
-        app_commands.Choice(name="24時間", value=24),
-    ])
+    @commands.Cog.listener()
+    async def on_interaction(self, interaction: discord.Interaction):
+        if interaction.type != discord.InteractionType.component:
+            return
+        custom_id = (interaction.data or {}).get("custom_id", "")
+        if custom_id.startswith("room_buy:"):
+            await handle_room_buy(interaction, custom_id)
+
+    @app_commands.command(name="room_panel_post", description="【管理者】ダッシュボードのパネルをこのチャンネルに設置")
+    @app_commands.describe(panel_id="ダッシュボードのパネルID")
     @app_commands.guild_only()
-    async def kumoyado_buy(self, interaction: discord.Interaction, room_type: str, hours: int):
-        now = time.localtime()
-        if 21 <= now.tm_hour < 23:
-            return await respond(interaction, "コアタイム中（21:00〜23:00）は購入できません。")
-        price = KUMO_PRICES.get(room_type, {}).get(hours, 0)
-        if not price:
-            return await respond(interaction, "無効な選択です。")
-        name = KUMO_NAMES.get(room_type, "ルーム")
-        await respond(interaction, f"**{name}**（{hours}時間）\n料金: **{price:,} LA**\n\n（購入処理は money.db と連携してください）")
+    async def room_panel_post(self, interaction: discord.Interaction, panel_id: int):
+        if not is_admin(interaction):
+            return await respond(interaction, "管理者権限が必要です。")
+        if not supabase:
+            return await respond(interaction, "Supabaseが設定されていません。")
+        await interaction.response.defer(ephemeral=True)
+        result = supabase.table("panels").select("*").eq("id", panel_id).eq("guild_id", interaction.guild_id).execute()
+        if not result.data:
+            return await interaction.followup.send("パネルが見つかりません。", ephemeral=True)
+        panel = result.data[0]
+        buttons_res = supabase.table("panel_buttons").select("*").eq("panel_id", panel_id).order("position").execute()
+        buttons = buttons_res.data or []
+        if not buttons:
+            return await interaction.followup.send("このパネルにボタンがありません。", ephemeral=True)
+        channel = interaction.channel
+        if not isinstance(channel, discord.TextChannel):
+            return await interaction.followup.send("テキストチャンネルで実行してください。", ephemeral=True)
+        try:
+            msg = await post_room_panel(channel, panel["title"], panel.get("description") or "", buttons)
+        except Exception as e:
+            return await interaction.followup.send(f"投稿に失敗しました: {e}", ephemeral=True)
+        supabase.table("panels").update({"channel_id": channel.id, "message_id": msg.id}).eq("id", panel_id).execute()
+        await interaction.followup.send(f"パネルを設置しました: {msg.jump_url}", ephemeral=True)
+
 
 
 async def setup(bot: commands.Bot):
